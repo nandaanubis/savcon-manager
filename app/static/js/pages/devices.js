@@ -12,14 +12,41 @@ export async function pageDevices(c) {
     <div class="search">${icon('search', 16)}<input id="dev-search" class="with-icon" placeholder="${t('dev.search')}" value="${esc(state.search)}"></div>
     <select id="dev-group"><option value="">${t('dev.allGroups')}</option>${state.groups.map((g) => `<option value="${g.id}" ${state.filterGroup == g.id ? 'selected' : ''}>${esc(g.name)}</option>`).join('')}</select>
     <div class="spacer"></div>
+    <span id="sel-count" class="selection-badge hidden"></span>
     <button class="btn" data-act="refresh-status">${icon('refresh', 15)} ${t('dev.refresh')}</button>
-    <button class="btn" data-act="backup-selected">${icon('play', 15)} ${t('dev.backupSel')}</button>
+    <button class="btn" id="btn-backup-selected" data-act="backup-selected">${icon('play', 15)} ${t('dev.backupSel')}</button>
     <button class="btn btn-primary" data-act="add-device">${icon('plus', 15)} ${t('dev.add')}</button>
   </div>
   <div class="card"><div class="table-wrap"><table>
     <thead><tr><th style="width:36px"><input type="checkbox" id="check-all"></th><th>${t('dev.col.device')}</th><th>${t('dev.col.group')}</th><th>${t('dev.col.type')}</th><th>${t('dev.col.conn')}</th><th>${t('dev.col.ver')}</th><th>${t('dev.col.status')}</th><th>${t('dev.col.last')}</th><th>${t('dev.col.act')}</th></tr></thead>
     <tbody id="device-tbody">${deviceRows()}</tbody>
   </table></div></div>`;
+  updateSelectionInfo();
+}
+
+export function updateSelectionInfo() {
+  const boxes = [...document.querySelectorAll('input[name=deviceCheck]')];
+  const checked = boxes.filter((x) => x.checked).length;
+  const total = boxes.length;
+  const badge = document.getElementById('sel-count');
+  if (badge) {
+    if (checked > 0) {
+      badge.textContent = `${checked} / ${total} selected`;
+      badge.classList.remove('hidden');
+    } else {
+      badge.textContent = '';
+      badge.classList.add('hidden');
+    }
+  }
+  const all = document.getElementById('check-all');
+  if (all) {
+    all.checked = total > 0 && checked === total;
+    all.indeterminate = checked > 0 && checked < total;
+  }
+  const btn = document.getElementById('btn-backup-selected');
+  if (btn) {
+    btn.innerHTML = `${icon('play', 15)} ${t('dev.backupSel')}${checked > 0 ? ` (${checked})` : ''}`;
+  }
 }
 
 export function filteredDevices() {

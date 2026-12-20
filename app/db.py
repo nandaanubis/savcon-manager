@@ -61,16 +61,34 @@ CREATE TABLE IF NOT EXISTS activity_logs (
   detail TEXT DEFAULT '',
   created_at TEXT NOT NULL DEFAULT (datetime('now'))
 );
+CREATE TABLE IF NOT EXISTS backup_jobs (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  job_type TEXT NOT NULL DEFAULT 'backup',
+  triggered_by TEXT NOT NULL DEFAULT 'manual',
+  status TEXT NOT NULL DEFAULT 'running',
+  total INTEGER NOT NULL DEFAULT 0,
+  completed INTEGER NOT NULL DEFAULT 0,
+  success INTEGER NOT NULL DEFAULT 0,
+  failed INTEGER NOT NULL DEFAULT 0,
+  current_device TEXT NOT NULL DEFAULT '',
+  dismissed INTEGER NOT NULL DEFAULT 0,
+  started_at TEXT NOT NULL DEFAULT (datetime('now')),
+  finished_at TEXT
+);
 CREATE INDEX IF NOT EXISTS idx_backups_device ON backups(device_id);
 CREATE INDEX IF NOT EXISTS idx_devices_group ON devices(group_id);
 """
 
 DEFAULT_SETTINGS = {
-    "smtp_enabled": "0", "smtp_host": "", "smtp_port": "587", "smtp_user": "",
+    "smtp_enabled": "0", "smtp_auto_sync": "0", "smtp_host": "", "smtp_port": "587", "smtp_user": "",
     "smtp_password": "", "smtp_from": "", "smtp_to": "", "smtp_tls": "1",
-    "sftp_enabled": "0", "sftp_host": "", "sftp_port": "22", "sftp_user": "",
+    "sftp_enabled": "0", "sftp_auto_sync": "0", "sftp_host": "", "sftp_port": "22", "sftp_user": "",
     "sftp_password": "", "sftp_path": "/backups",
-    "gdrive_enabled": "0", "gdrive_credentials": "", "gdrive_folder_id": "",
+    "gdrive_enabled": "0", "gdrive_auto_sync": "0", "gdrive_auth_mode": "oauth",
+    "gdrive_credentials": "", "gdrive_folder_id": "",
+    "gdrive_oauth_client_id": "", "gdrive_oauth_client_secret": "",
+    "gdrive_oauth_redirect_uri": "", "gdrive_oauth_refresh_token": "",
+    "gdrive_oauth_email": "",
     "auto_enabled": "0", "auto_cron": "0 2 * * *", "auto_groups": "",
     "login_background": "aurora", "login_opacity": "72", "app_name": "Savcon Manager",
 }
@@ -104,10 +122,18 @@ def init_db():
         cols = {r["name"] for r in conn.execute("PRAGMA table_info(devices)").fetchall()}
         if "export_sensitive" not in cols:
             conn.execute("ALTER TABLE devices ADD COLUMN export_sensitive INTEGER NOT NULL DEFAULT 1")
+        job_cols = {r["name"] for r in conn.execute("PRAGMA table_info(backup_jobs)").fetchall()}
+        if "job_type" not in job_cols:
+            conn.execute("ALTER TABLE backup_jobs ADD COLUMN job_type TEXT NOT NULL DEFAULT 'backup'")
         for k, v in DEFAULT_SETTINGS.items():
             conn.execute(
                 "INSERT OR IGNORE INTO settings(key, value) VALUES(?, ?)", (k, v)
             )
+        # Recover any job left in 'running' state after a process/container restart.
+        conn.execute(
+            "UPDATE backup_jobs SET status='interrupted', current_device='', "
+            "finished_at=datetime('now') WHERE status='running'"
+        )
     try:
         DB_PATH.chmod(0o600)
     except OSError:

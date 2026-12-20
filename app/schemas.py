@@ -52,3 +52,11 @@ class SettingsIn(BaseModel):
 class BackupRunIn(BaseModel):
     device_ids: Optional[list[int]] = None
     group_id: Optional[int] = None
+
+
+class BackupSyncIn(BaseModel):
+    backend: Literal["all", "gdrive", "sftp", "email"] = "all"
+
+
+class GdriveCompleteIn(BaseModel):
+    callback_url: str = Field(min_length=1, max_length=2048)

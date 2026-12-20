@@ -1,11 +1,14 @@
 """Optional delivery backends: Email, Google Drive, SFTP."""
 import json
+import logging
 import re
 import smtplib
 from email.message import EmailMessage
 from pathlib import Path
 
+logger = logging.getLogger(__name__)
 _SAFE_RE = re.compile(r"[^A-Za-z0-9_.-]+")
+_BACKUP_STAMP_RE = re.compile(r"_\d{8}_\d{6}\.txt$")
 
 
 def safe_name(name: str) -> str:
@@ -92,32 +95,130 @@ def send_sftp(settings: dict, filepath: Path, filename: str, device: dict) -> st
         return f"sftp: failed ({exc})"
 
 
+GDRIVE_SCOPE = "https://www.googleapis.com/auth/drive.file"
+GDRIVE_TOKEN_URI = "https://oauth2.googleapis.com/token"
+
+
+def _build_gdrive_credentials(settings: dict):
+    """Build Google Drive credentials using either OAuth 2.0 or Service Account."""
+    auth_mode = (settings.get("gdrive_auth_mode") or "").strip().lower()
+    refresh_token = (settings.get("gdrive_oauth_refresh_token") or "").strip()
+    creds_json = (settings.get("gdrive_credentials") or "").strip()
+
+    # Auto-fallback to service_account if mode isn't explicitly oauth and JSON is present.
+    use_oauth = auth_mode == "oauth" or (not auth_mode and bool(refresh_token))
+    if use_oauth or (refresh_token and not creds_json):
+        from google.oauth2.credentials import Credentials
+
+        client_id = (settings.get("gdrive_oauth_client_id") or "").strip()
+        client_secret = (settings.get("gdrive_oauth_client_secret") or "").strip()
+        if not client_id or not client_secret:
+            return None, "gdrive: missing OAuth Client ID or Client Secret"
+        if not refresh_token:
+            return None, "gdrive: not connected — click 'Connect Google Drive' in Settings"
+        creds = Credentials(
+            token=None,
+            refresh_token=refresh_token,
+            token_uri=GDRIVE_TOKEN_URI,
+            client_id=client_id,
+            client_secret=client_secret,
+            scopes=[GDRIVE_SCOPE],
+        )
+        return creds, None
+
+    from google.oauth2 import service_account
+
+    if not creds_json:
+        return None, "gdrive: missing service account JSON"
+    info = json.loads(creds_json)
+    creds = service_account.Credentials.from_service_account_info(info, scopes=[GDRIVE_SCOPE])
+    return creds, None
+
+
+def _extract_gdrive_folder_id(raw: str) -> str | None:
+    folder_raw = (raw or "").strip()
+    m = re.search(r"/folders/([A-Za-z0-9_-]+)", folder_raw)
+    if m:
+        return m.group(1)
+    if not folder_raw:
+        return None
+    return folder_raw if re.match(r"^[A-Za-z0-9_-]+$", folder_raw) else folder_raw
+
+
+def _escape_drive_q(value: str) -> str:
+    return value.replace("\\", "\\\\").replace("'", "\\'")
+
+
+def _gdrive_parent_clause(folder_id: str | None) -> str:
+    return f"'{_escape_drive_q(folder_id)}' in parents" if folder_id else "'root' in parents"
+
+
+def _enforce_gdrive_retention(service, folder_id: str | None, device_prefix: str, retention: int) -> int:
+    """Keep only the newest `retention` backup files for `device_prefix` in Drive."""
+    if not device_prefix:
+        return 0
+    keep = max(1, min(10, int(retention or 5)))
+    prefix_esc = _escape_drive_q(f"{device_prefix}_")
+    q = f"{_gdrive_parent_clause(folder_id)} and trashed = false and name contains '{prefix_esc}'"
+    resp = service.files().list(
+        q=q,
+        fields="files(id, name, createdTime)",
+        pageSize=100,
+        orderBy="createdTime desc,name desc",
+        supportsAllDrives=True,
+        includeItemsFromAllDrives=True,
+    ).execute()
+    exact_re = re.compile(rf"^{re.escape(device_prefix)}_\d{{8}}_\d{{6}}\.txt$")
+    matched = [f for f in (resp.get("files") or []) if exact_re.match(f.get("name") or "")]
+    deleted = 0
+    for old in matched[keep:]:
+        try:
+            service.files().delete(fileId=old["id"], supportsAllDrives=True).execute()
+            deleted += 1
+        except Exception as exc:
+            logger.warning("Failed to delete old Drive backup %s: %s", old.get("name"), exc)
+    return deleted
+
+
 def send_gdrive(settings: dict, filepath: Path, filename: str, device: dict) -> str:
     if settings.get("gdrive_enabled") != "1":
         return "gdrive disabled"
     try:
-        from google.oauth2 import service_account
         from googleapiclient.discovery import build
         from googleapiclient.http import MediaFileUpload
 
-        creds_json = settings.get("gdrive_credentials", "").strip()
-        if not creds_json:
-            return "gdrive: missing service account JSON"
-        info = json.loads(creds_json)
-        scopes = ["https://www.googleapis.com/auth/drive.file"]
-        creds = service_account.Credentials.from_service_account_info(info, scopes=scopes)
+        creds, err = _build_gdrive_credentials(settings)
+        if err:
+            return err
         service = build("drive", "v3", credentials=creds, cache_discovery=False)
-        folder_id = settings.get("gdrive_folder_id", "").strip() or None
-        metadata = {"name": filename}
-        if folder_id:
-            metadata["parents"] = [folder_id]
-        media = MediaFileUpload(str(filepath), mimetype="text/plain", resumable=False)
-        service.files().create(
-            body=metadata,
-            media_body=media,
-            fields="id",
+        folder_id = _extract_gdrive_folder_id(settings.get("gdrive_folder_id") or "")
+
+        # Skip uploading a duplicate copy if this exact filename already exists in Drive.
+        fn_esc = _escape_drive_q(filename)
+        existing = service.files().list(
+            q=f"{_gdrive_parent_clause(folder_id)} and trashed = false and name = '{fn_esc}'",
+            fields="files(id)",
+            pageSize=1,
             supportsAllDrives=True,
-        ).execute()
+            includeItemsFromAllDrives=True,
+        ).execute().get("files") or []
+
+        if not existing:
+            metadata = {"name": filename}
+            if folder_id:
+                metadata["parents"] = [folder_id]
+            media = MediaFileUpload(str(filepath), mimetype="text/plain", resumable=False)
+            service.files().create(
+                body=metadata,
+                media_body=media,
+                fields="id",
+                supportsAllDrives=True,
+            ).execute()
+
+        # Enforce per-device retention matching local retention (1-10 files).
+        if _BACKUP_STAMP_RE.search(filename):
+            device_prefix = _BACKUP_STAMP_RE.sub("", filename)
+            _enforce_gdrive_retention(service, folder_id, device_prefix, device.get("retention", 5))
         return "gdrive: ok"
     except Exception as exc:
         return f"gdrive: failed ({exc})"

@@ -27,8 +27,9 @@ VERSION_COMMANDS = {
     "dell_ftos": "show version",
     "alcatel": "show version",
 }
-# RouterOS: only the standard `export` command is used. The `show-sensitive`
-# flag includes secrets (e.g. PPP passwords) when the account allows it.
+# RouterOS: v7 uses `/export show-sensitive` to include secrets when enabled;
+# v6 already includes secrets on `/export` and rejects `show-sensitive` with
+# "expected end of command".
 ERROR_MARKERS = [
     "insufficient permissions",
     "not enough permissions",
@@ -37,6 +38,12 @@ ERROR_MARKERS = [
     "bad command name",
     "no such command",
     "invalid command name",
+    "expected end of command",
+    "expected command name",
+    "syntax error",
+    "unknown parameter",
+    "no such item",
+    "invalid value",
     "authentication failed",
     "login failure",
     "login incorrect",
@@ -236,6 +243,22 @@ def _score_config(text: str) -> int:
     return count
 
 
+def _mikrotik_major_version(version: str) -> int | None:
+    m = re.match(r"^\s*(\d+)\.", str(version or ""))
+    return int(m.group(1)) if m else None
+
+
+def _mikrotik_export_variants(version: str, export_sensitive: bool) -> list[str]:
+    """Choose RouterOS export command(s) based on detected major version."""
+    major = _mikrotik_major_version(version)
+    if major is not None and major < 7:
+        # RouterOS v6 rejects `show-sensitive` ("expected end of command").
+        return ["/export"]
+    if export_sensitive:
+        return ["/export show-sensitive", "/export"]
+    return ["/export"]
+
+
 def _transport(device, commands, timeout, force_shell=False):
     connection = device.get("connection", "ssh")
     dtype = device.get("device_type", "mikrotik")
@@ -245,7 +268,14 @@ def _transport(device, commands, timeout, force_shell=False):
         return _telnet(*args)
     if force_shell or dtype != "mikrotik":
         return _ssh_shell(*args)
-    return _ssh_exec(*args)
+    try:
+        return _ssh_exec(*args)
+    except (paramiko.AuthenticationException, paramiko.BadHostKeyException):
+        raise
+    except (paramiko.SSHException, EOFError, socket.timeout, TimeoutError):
+        # One quick retry handles transient RouterOS SSH banner drops during bulk runs.
+        time.sleep(1.0)
+        return _ssh_exec(*args)
 
 
 def fetch_config(device: dict, timeout: int = 25, version_only: bool = False) -> dict:
@@ -266,7 +296,7 @@ def fetch_config(device: dict, timeout: int = 25, version_only: bool = False) ->
             version = parse_version(version_text)
 
             sensitive = int(device.get("export_sensitive", 1) or 0) == 1
-            variants = ["/export show-sensitive", "/export"] if sensitive else ["/export"]
+            variants = _mikrotik_export_variants(version, sensitive)
             best = ""
             error = ""
             for variant in variants:

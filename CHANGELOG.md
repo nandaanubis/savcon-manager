@@ -4,6 +4,99 @@ All notable changes to **Savcon Manager** are documented here.
 
 ---
 
+## [1.2.2] - 2026-12-20 — 🧹 Google Drive Retention & Security Audit
+
+### ✨ Added
+- **Google Drive per-device retention**: `send_gdrive()` now keeps only the newest `retention` (1–10) backups per device prefix in the Drive folder (exact `<prefix>_YYYYMMDD_HHMMSS.txt` matching so e.g. `SW-1` never deletes `SW-10`) and skips re-uploading duplicate filenames.
+
+### 🔒 Security
+- Added `Content-Security-Policy` and `Permissions-Policy` HTTP headers in [main.py](app/main.py).
+- Stopped returning `gdrive_oauth_client_secret` in `GET /api/settings` (already preserved when left blank on save).
+- Replaced untyped `dict` body on `POST /api/settings/gdrive/oauth/complete` with `GdriveCompleteIn` schema (`max_length=2048`).
+- Escaped Drive query literals (`_escape_drive_q`) and asserted `https://accounts.google.com/` prefix on OAuth URLs in frontend.
+- Tightened host `/opt/savcon-manager/app` permissions (`755` dirs / `644` files).
+- Audited all 50 Python packages against OSV.dev: **49 clean**, 1 known/accepted advisory (`paramiko==3.5.0` `CVE-2026-44405` pinned for legacy Cisco NX-OS `ssh-rsa`).
+
+---
+
+## [1.2.1] - 2026-12-20 — 📊 Sync Progress Bar & Active-Only Backends
+
+### ✨ Added
+- **Sync Latest progress bar**: `POST /api/backups/sync-latest` now runs 1-by-1 in a background thread (`HTTP 202`, persisted in `backup_jobs` with `job_type='sync'`). Displays exclusively on the **Backups** menu across reloads, locks backup/sync controls while running, and auto-closes with a live 10s countdown when finished.
+- **Active-only Sync modal**: `Sync Latest` now lists only backends currently enabled in **Settings → Storage** (hides disabled backends).
+- Deduplicated per-backend sync status messages (`merge_delivery_message`) so repeated syncs replace old `gdrive: ok`/`failed` instead of stacking duplicates.
+
+---
+
+## [1.2.0] - 2026-12-20 — ☁️ Explicit Auto-Sync & Manual Sync
+
+### ✨ Added
+- **Local-first Auto-Sync toggles** (`smtp_auto_sync`, `sftp_auto_sync`, `gdrive_auto_sync`) in **Settings → Storage**: keep devices on `local` and opt in per backend to automatically sync every valid local backup after completion (no duplicate uploads).
+- **Manual Sync controls** in **Backups**: per-row **Sync** button (`POST /api/backups/{id}/sync`) and toolbar **Sync Latest** modal (`POST /api/backups/sync-latest`) with backend selector (`All enabled`, `Google Drive`, `SFTP`, `Email`).
+- Full 5-language localization (`id`, `en`, `es`, `zh`, `pt`) for the Google Drive OAuth setup guide and Auto-Sync/Sync UI.
+- Screenshot-safe blur (hover/focus to reveal) for connected email (showing only first 3 characters), **Folder ID**, and **OAuth Client ID**.
+
+---
+
+## [1.1.3] - 2026-12-20 — 📖 Detailed Google Drive Setup Guide
+
+### Improved
+- Expanded the in-panel Google Drive OAuth setup guide with explicit **Test users**, **Publish app** (avoiding 7-day token expiry), what to copy for **Client ID / Client Secret / Folder ID / Callback URL**, and clickable Google Cloud links.
+- `send_gdrive()` now accepts either a raw **Folder ID** or a full Google Drive folder URL (`.../folders/<ID>`).
+- Clearer error message when the OAuth callback URL is opened directly without `code=`/`state=`.
+
+---
+
+## [1.1.1] - 2026-12-20 — 🔗 Google Drive Generate Link Flow
+
+### ✨ Added
+- Added **Generate Link + Copy Link + Paste Redirected URL** flow (`POST /api/settings/gdrive/oauth/complete`) for connecting personal Google Drive over LAN HTTP without needing an HTTPS domain or SSH tunnel.
+- Added clipboard fallback (`copyText`) so Copy buttons work reliably on non-HTTPS LAN origins.
+
+---
+
+## [1.1.0] - 2026-12-20 — ☁️ Google Drive Browser OAuth 2.0
+
+### ✨ Added
+- **Google Drive OAuth 2.0 browser login** for personal Gmail / My Drive accounts (no Service Account storage quota error): configure OAuth Client ID & Secret, copy Redirect URI, click **Connect Google Drive**, sign in via browser, and view connected email / Disconnect button.
+- Added `GET /api/settings/gdrive/oauth/start`, `GET /api/settings/gdrive/oauth/callback` (single-use CSRF `state`), and `POST /api/settings/gdrive/oauth/disconnect`.
+- Retained **Service Account JSON** mode for Google Workspace Shared Drives (`gdrive_auth_mode` selector).
+- Added live ticking countdown on the finished backup progress bar auto-close (`10s` → `0s`).
+
+### 🔒 Security
+- Raw `gdrive_oauth_refresh_token` is never returned to the browser or editable via `PUT /api/settings`; `gdrive_oauth_client_secret` is preserved when left blank.
+
+---
+
+## [1.0.5] - 2026-12-20 — 🔒 Devices Progress Banner & Backup Lock
+
+### Changed
+- Moved backup progress banner to display exclusively on the **Devices** menu (still auto-closes 10s after completion if not manually dismissed).
+- Locked all backup triggers (`backup-all`, `backup-selected`, `backup-group`, and single `backup-device`) while a backup job is running — both in the UI and via HTTP `409` on `POST /api/devices/{id}/backup`.
+
+---
+
+## [1.0.4] - 2026-12-20 — ✨ Backup Filters & Dashboard Progress Banner
+
+### ✨ Added
+- **Backups filter & sort**: added search box (device/filename/message), status filter (`success` / `failed`), and time sorting (`Newest first` / `Oldest first`, plus clickable `Time` column header).
+- **Dashboard-only progress banner**: backup progress banner is now shown exclusively on the Dashboard page and auto-closes 10 seconds after completion if not manually dismissed.
+
+---
+
+## [1.0.3] - 2026-12-20 — 🚀 RouterOS v6/v7 & Live Backup Progress
+
+### 🔴 Fixed
+- **RouterOS v6 backup bug**: v6 rejects `/export show-sensitive` with `expected end of command (line 1 column 9)`. Connector now detects the RouterOS major version first and uses `/export` directly for v6 (and `/export show-sensitive` with fallback for v7+). Added `expected end of command`, `expected command name`, `syntax error`, `unknown parameter`, `no such item`, and `invalid value` to `ERROR_MARKERS`.
+- **Version preservation**: `test_device` no longer overwrites an already-known OS version with `Unknown` when `show version` alone fails to parse (e.g. Alcatel / Cisco read-only).
+- **Transient SSH retry**: added one quick retry for transient SSH banner/timeout drops during bulk MikroTik backups.
+
+### ✨ Added
+- **Device selection counter**: displays `X / Y selected` badge and count on the `Backup Selected (X)` button, syncing Select All indeterminate state across filters and search.
+- **Persistent 1-by-1 backup progress bar**: bulk backups (`POST /api/backups/run`, HTTP `202`) now run sequentially in a background thread persisted in SQLite (`backup_jobs`), exposed via `GET /api/backups/job` and `POST /api/backups/job/{id}/dismiss`. Progress banner stays visible across navigation and full page reloads.
+
+---
+
 ## [1.0.2] - 2026-12-20 — 🛠️ Bugfix & Hardening Release
 
 ### 🔴 Fixed

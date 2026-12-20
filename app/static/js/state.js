@@ -2,7 +2,7 @@
 export const API = '/api';
 export const APP = {
   name: 'Savcon Manager',
-  version: '1.0.2',
+  version: '1.2.2',
   release: '2026.12.20',
   author: 'Nanda Anubis',
 };
@@ -32,6 +32,9 @@ export const state = {
   search: '',
   filterGroup: '',
   backupFilter: '',
+  backupStatusFilter: '',
+  backupSort: 'desc',
+  backupSearch: '',
   bg: 'aurora',
   loginOpacity: 72,
   modalCtx: {},
