@@ -1,33 +1,57 @@
 """Backup engine: fetch config, store locally, deliver, enforce retention."""
-import re
-from datetime import datetime
+import logging
+from datetime import datetime, timezone
 from pathlib import Path
 
 from ..config import BACKUP_DIR
 from ..db import db, get_settings
 from .connector import fetch_config
-from .storage_backends import send_email, send_gdrive, send_sftp
+from .storage_backends import safe_name, send_email, send_gdrive, send_sftp
 
-SAFE = re.compile(r"[^A-Za-z0-9_.-]+")
+logger = logging.getLogger(__name__)
+MAX_FAILED_LOGS_PER_DEVICE = 20
 
 
-def _safe_name(name: str) -> str:
-    return SAFE.sub("_", name).strip("_") or "device"
+def safe_backup_path(filepath: str) -> Path | None:
+    """Ensure a DB backup filepath resolves inside BACKUP_DIR."""
+    if not filepath or filepath == "-":
+        return None
+    try:
+        root = BACKUP_DIR.resolve()
+        candidate = Path(filepath).resolve()
+        candidate.relative_to(root)
+        return candidate
+    except (ValueError, OSError):
+        return None
 
 
 def enforce_retention(conn, device_id: int, device_name: str, retention: int):
     retention = max(1, min(10, int(retention or 5)))
+    # Only count successful backups toward retention so failed attempts
+    # can never purge valid historical backups.
     rows = conn.execute(
-        "SELECT id, filepath FROM backups WHERE device_id=? ORDER BY created_at DESC, id DESC",
+        "SELECT id, filepath FROM backups "
+        "WHERE device_id=? AND status='success' "
+        "ORDER BY created_at DESC, id DESC",
         (device_id,),
     ).fetchall()
     for row in rows[retention:]:
-        try:
-            p = Path(row["filepath"])
-            if p.exists():
+        p = safe_backup_path(row["filepath"])
+        if p and p.exists():
+            try:
                 p.unlink()
-        except Exception:
-            pass
+            except OSError as exc:
+                logger.warning("Failed to remove old backup %s: %s", p, exc)
+        conn.execute("DELETE FROM backups WHERE id=?", (row["id"],))
+
+    # Cap retained failed log rows per device to avoid unbounded DB growth.
+    failed_rows = conn.execute(
+        "SELECT id FROM backups "
+        "WHERE device_id=? AND status='failed' "
+        "ORDER BY created_at DESC, id DESC",
+        (device_id,),
+    ).fetchall()
+    for row in failed_rows[MAX_FAILED_LOGS_PER_DEVICE:]:
         conn.execute("DELETE FROM backups WHERE id=?", (row["id"],))
 
 
@@ -52,7 +76,9 @@ def backup_device(device_id: int, triggered_by: str = "manual") -> dict:
         settings = get_settings(conn)
 
     result = fetch_config(device)
-    now = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+    # Store DB timestamps in UTC to match SQLite datetime('now').
+    now_utc = datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M:%S")
+    # Keep filename timestamp in container local timezone for readability.
     stamp = datetime.now().strftime("%Y%m%d_%H%M%S")
 
     if not result.get("success"):
@@ -66,35 +92,45 @@ def backup_device(device_id: int, triggered_by: str = "manual") -> dict:
                 "VALUES(?,?,?,?,0,'failed',?)",
                 (device_id, device["name"], "-", "-", result.get("error", "unknown error")),
             )
+            enforce_retention(conn, device_id, device["name"], device.get("retention", 5))
         return {"success": False, "error": result.get("error")}
 
-    folder = BACKUP_DIR / _safe_name(device["name"])
+    folder = BACKUP_DIR / safe_name(device["name"])
     folder.mkdir(parents=True, exist_ok=True)
-    filename = f"{_safe_name(device['name'])}_{stamp}.txt"
+    filename = f"{safe_name(device['name'])}_{stamp}.txt"
     filepath = folder / filename
-    filepath.write_text(result["config"], encoding="utf-8")
+    tmp_path = folder / f".{filename}.tmp"
+    tmp_path.write_text(result["config"], encoding="utf-8")
+    tmp_path.replace(filepath)
     size = filepath.stat().st_size
 
     delivery = deliver(device, settings, filepath, filename)
-    with db() as conn:
-        conn.execute(
-            "INSERT INTO backups(device_id, device_name, filename, filepath, size, storage, status, message) "
-            "VALUES(?,?,?,?,?,?, 'success', ?)",
-            (
-                device_id,
-                device["name"],
-                filename,
-                str(filepath),
-                size,
-                device.get("storage_mode", "local"),
-                delivery,
-            ),
-        )
-        conn.execute(
-            "UPDATE devices SET status='online', version=?, last_backup_at=? WHERE id=?",
-            (result.get("version") or "Unknown", now, device_id),
-        )
-        enforce_retention(conn, device_id, device["name"], device.get("retention", 5))
+    try:
+        with db() as conn:
+            conn.execute(
+                "INSERT INTO backups(device_id, device_name, filename, filepath, size, storage, status, message) "
+                "VALUES(?,?,?,?,?,?, 'success', ?)",
+                (
+                    device_id,
+                    device["name"],
+                    filename,
+                    str(filepath),
+                    size,
+                    device.get("storage_mode", "local"),
+                    delivery,
+                ),
+            )
+            conn.execute(
+                "UPDATE devices SET status='online', version=?, last_backup_at=? WHERE id=?",
+                (result.get("version") or "Unknown", now_utc, device_id),
+            )
+            enforce_retention(conn, device_id, device["name"], device.get("retention", 5))
+    except Exception:
+        try:
+            filepath.unlink(missing_ok=True)
+        except OSError:
+            pass
+        raise
 
     return {
         "success": True,
@@ -102,7 +138,7 @@ def backup_device(device_id: int, triggered_by: str = "manual") -> dict:
         "filename": filename,
         "size": size,
         "delivery": delivery,
-        "at": now,
+        "at": now_utc,
     }
 
 

@@ -1,8 +1,15 @@
 """Optional delivery backends: Email, Google Drive, SFTP."""
 import json
+import re
 import smtplib
 from email.message import EmailMessage
 from pathlib import Path
+
+_SAFE_RE = re.compile(r"[^A-Za-z0-9_.-]+")
+
+
+def safe_name(name: str) -> str:
+    return _SAFE_RE.sub("_", name).strip("_") or "device"
 
 
 def send_email(settings: dict, filepath: Path, filename: str, device: dict) -> str:
@@ -64,7 +71,7 @@ def send_sftp(settings: dict, filepath: Path, filename: str, device: dict) -> st
         client.connect(host, port=port, username=user, password=password, timeout=20)
         sftp = client.open_sftp()
         try:
-            folder = f"{base.rstrip('/')}/{device['name']}"
+            folder = f"{base.rstrip('/')}/{safe_name(device['name'])}"
             try:
                 sftp.stat(folder)
             except IOError:
@@ -105,7 +112,12 @@ def send_gdrive(settings: dict, filepath: Path, filename: str, device: dict) -> 
         if folder_id:
             metadata["parents"] = [folder_id]
         media = MediaFileUpload(str(filepath), mimetype="text/plain", resumable=False)
-        service.files().create(body=metadata, media_body=media, fields="id").execute()
+        service.files().create(
+            body=metadata,
+            media_body=media,
+            fields="id",
+            supportsAllDrives=True,
+        ).execute()
         return "gdrive: ok"
     except Exception as exc:
         return f"gdrive: failed ({exc})"

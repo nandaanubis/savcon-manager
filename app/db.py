@@ -108,6 +108,10 @@ def init_db():
             conn.execute(
                 "INSERT OR IGNORE INTO settings(key, value) VALUES(?, ?)", (k, v)
             )
+    try:
+        DB_PATH.chmod(0o600)
+    except OSError:
+        pass
 
 
 def get_settings(conn=None):
@@ -136,7 +140,8 @@ def save_settings(values: dict, conn=None):
                 "ON CONFLICT(key) DO UPDATE SET value=excluded.value",
                 (k, str(v)),
             )
-        conn.commit()
+        if own:
+            conn.commit()
     finally:
         if own:
             conn.close()

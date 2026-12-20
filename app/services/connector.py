@@ -76,10 +76,10 @@ def parse_version(text: str) -> str:
     return ""
 
 
-def _read_chan_idle(chan, timeout=20, quiet=0.7):
+def _read_chan_idle(chan, timeout=20, quiet=1.5, wait_first=6.0):
     data = b""
     start = time.time()
-    last = time.time()
+    last = start
     while time.time() - start < timeout:
         if chan.recv_ready():
             chunk = chan.recv(65536)
@@ -87,16 +87,20 @@ def _read_chan_idle(chan, timeout=20, quiet=0.7):
                 break
             data += chunk
             last = time.time()
-        elif time.time() - last > quiet:
-            break
+        else:
+            now = time.time()
+            if data and (now - last > quiet):
+                break
+            if not data and (now - start > min(timeout, wait_first)):
+                break
         time.sleep(0.1)
     return data.decode("utf-8", errors="ignore")
 
 
-def _read_tn_idle(tn, timeout=20, quiet=0.7):
+def _read_tn_idle(tn, timeout=20, quiet=1.5, wait_first=6.0):
     data = b""
     start = time.time()
-    last = time.time()
+    last = start
     while time.time() - start < timeout:
         try:
             chunk = tn.read_very_eager()
@@ -105,8 +109,12 @@ def _read_tn_idle(tn, timeout=20, quiet=0.7):
         if chunk:
             data += chunk
             last = time.time()
-        elif time.time() - last > quiet:
-            break
+        else:
+            now = time.time()
+            if data and (now - last > quiet):
+                break
+            if not data and (now - start > min(timeout, wait_first)):
+                break
         time.sleep(0.1)
     return data.decode("utf-8", errors="ignore")
 
@@ -143,7 +151,7 @@ def _ssh_shell(host, port, username, password, commands, timeout):
     try:
         chan = client.invoke_shell(term="vt100", width=240, height=2000)
         time.sleep(0.6)
-        _read_chan_idle(chan, timeout=6, quiet=0.5)
+        _read_chan_idle(chan, timeout=6, quiet=1.0, wait_first=4.0)
         for cmd in commands:
             chan.send(cmd + "\n")
             time.sleep(0.3)
@@ -161,7 +169,7 @@ def _telnet(host, port, username, password, commands, timeout):
         tn.write(username.encode() + b"\n")
         tn.expect([rb"[Pp]assword\s*[:>]", rb"[Pp]assphrase\s*[:>]"], timeout)
         tn.write(password.encode() + b"\r\n")
-        post_login = _read_tn_idle(tn, timeout=6, quiet=0.5)
+        post_login = _read_tn_idle(tn, timeout=6, quiet=1.0, wait_first=4.0)
         if _looks_like_login_error(post_login):
             raise RuntimeError(
                 "Telnet login ditolak device - periksa username/password "
@@ -183,7 +191,11 @@ def strip_echo(text: str, command: str) -> str:
     skipped = False
     for line in lines:
         stripped = line.strip()
-        if not skipped and command.lower() in stripped.lower() and not stripped.startswith("#"):
+        if (
+            not skipped
+            and command.lower() in stripped.lower()
+            and not stripped.startswith(("#", "!"))
+        ):
             skipped = True
             continue
         out.append(line)
@@ -191,8 +203,17 @@ def strip_echo(text: str, command: str) -> str:
 
 
 def _looks_like_error(text: str) -> bool:
-    low = text.lower()
-    return any(marker in low for marker in ERROR_MARKERS)
+    lines = [ln.strip() for ln in text.split("\n") if ln.strip()]
+    if not lines:
+        return False
+    # Only treat as a CLI error when the output is short or starts with an error
+    # line, so banners/ACLs/comments mentioning e.g. "access denied" inside a
+    # valid full configuration never cause false positives.
+    if len(lines) <= 12:
+        low = "\n".join(lines).lower()
+        return any(marker in low for marker in ERROR_MARKERS)
+    head = "\n".join(lines[:3]).lower()
+    return any(head.startswith(marker) or f": {marker}" in head for marker in ERROR_MARKERS)
 
 
 def _looks_like_login_error(text: str) -> bool:
@@ -234,13 +255,16 @@ def fetch_config(device: dict, timeout: int = 25, version_only: bool = False) ->
     config_cmd = COMMAND_PROFILES.get(dtype, COMMAND_PROFILES["cisco"])
 
     try:
-        ver_raw = _transport(device, [version_cmd], timeout)
-        version_text = clean(ver_raw[0]) if ver_raw else ""
-        version = parse_version(version_text)
         if version_only:
-            return {"success": True, "version": version}
+            ver_raw = _transport(device, [version_cmd], timeout)
+            version_text = clean(ver_raw[0]) if ver_raw else ""
+            return {"success": True, "version": parse_version(version_text)}
 
         if dtype == "mikrotik":
+            ver_raw = _transport(device, [version_cmd], timeout)
+            version_text = clean(ver_raw[0]) if ver_raw else ""
+            version = parse_version(version_text)
+
             sensitive = int(device.get("export_sensitive", 1) or 0) == 1
             variants = ["/export show-sensitive", "/export"] if sensitive else ["/export"]
             best = ""
@@ -285,7 +309,8 @@ def fetch_config(device: dict, timeout: int = 25, version_only: bool = False) ->
                 return {"success": False, "error": detail, "version": version}
             return {"success": True, "version": version, "config": config_text}
 
-        # Cisco / Dell FTOS / Alcatel: disable paging where needed, then read version + config.
+        # Cisco / Dell FTOS / Alcatel: open a single session to disable paging
+        # (where needed), then collect both version and configuration.
         paging = PAGING_COMMANDS.get(dtype, ["terminal length 0"])
         raw = _transport(
             device,
@@ -296,12 +321,12 @@ def fetch_config(device: dict, timeout: int = 25, version_only: bool = False) ->
         config_text = strip_echo(clean(raw[-1]), config_cmd)
         # some read-only accounts cannot run "show version"; fall back to the
         # version line inside running-config (e.g. NX-OS: version 5.0(3)U5(1f))
-        version = version or parse_version(clean(raw[-2])) or parse_version(config_text)
+        version = parse_version(clean(raw[-2])) or parse_version(config_text)
         if _score_config(config_text) < 1:
             return {
                 "success": False,
                 "version": version,
-                "error": "Output 'show running-config' kosong atau ditolak. Periksa hak akses user.",
+                "error": f"Output '{config_cmd}' kosong atau ditolak. Periksa hak akses user.",
             }
         return {"success": True, "version": version, "config": config_text}
 

@@ -2,15 +2,15 @@ from contextlib import asynccontextmanager
 from pathlib import Path
 
 from fastapi import FastAPI, HTTPException
-from fastapi.responses import FileResponse
+from fastapi.responses import FileResponse, Response
 from fastapi.staticfiles import StaticFiles
 
 from . import routes
 from .auth import hash_password
 from .config import (
+    APP_NAME,
     AUTHOR,
     BACKGROUND_DIR,
-    DATA_DIR,
     DEFAULT_ADMIN_PASSWORD,
     DEFAULT_ADMIN_USER,
     RELEASE,
@@ -35,7 +35,7 @@ async def lifespan(app: FastAPI):
     stop_scheduler()
 
 
-app = FastAPI(title="Savcon Manager", version="1.0.1", lifespan=lifespan)
+app = FastAPI(title=APP_NAME, version=VERSION, lifespan=lifespan)
 
 app.include_router(routes.router)
 
@@ -58,7 +58,7 @@ async def security_headers(request, call_next):
 def health():
     return {
         "status": "ok",
-        "app": "Savcon Manager",
+        "app": APP_NAME,
         "version": VERSION,
         "release": RELEASE,
         "author": AUTHOR,
@@ -68,12 +68,17 @@ def health():
 @app.get("/api/about")
 def about():
     return {
-        "app": "Savcon Manager",
+        "app": APP_NAME,
         "version": VERSION,
         "release": RELEASE,
         "author": AUTHOR,
         "description": "Network configuration backup manager",
     }
+
+
+@app.get("/favicon.ico", include_in_schema=False)
+def favicon():
+    return Response(status_code=204)
 
 
 @app.get("/media/{rest:path}")

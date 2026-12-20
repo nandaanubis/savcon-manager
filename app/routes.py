@@ -1,12 +1,14 @@
-import os
+import re
+import sqlite3
+import tempfile
 import threading
 import time
 from pathlib import Path
 
-from fastapi import APIRouter, Depends, File, HTTPException, Request, UploadFile
+from apscheduler.triggers.cron import CronTrigger
+from fastapi import APIRouter, Depends, File, HTTPException, Query, Request, UploadFile
 from fastapi.responses import FileResponse, PlainTextResponse
 
-from .config import BACKGROUND_DIR
 from .auth import (
     create_token,
     get_current_user,
@@ -14,8 +16,10 @@ from .auth import (
     require_admin,
     verify_password,
 )
-from .db import db, get_settings, log_action, save_settings
+from .config import BACKGROUND_DIR
+from .db import DEFAULT_SETTINGS, db, get_settings, log_action, save_settings
 from .schemas import (
+    BackgroundIn,
     BackupRunIn,
     DeviceIn,
     GroupIn,
@@ -24,7 +28,12 @@ from .schemas import (
     SettingsIn,
     UserIn,
 )
-from .services.backup import backup_all_enabled, backup_device, refresh_all_status
+from .services.backup import (
+    backup_all_enabled,
+    backup_device,
+    refresh_all_status,
+    safe_backup_path,
+)
 from .services.connector import check_tcp, fetch_config
 from .services.scheduler import reload_jobs
 from .services.storage_backends import send_email, send_gdrive, send_sftp
@@ -35,6 +44,34 @@ _login_lock = threading.Lock()
 _login_attempts: dict[str, tuple[int, float]] = {}
 LOGIN_LIMIT = 5
 LOGIN_WINDOW = 300  # seconds
+
+ALLOWED_BG_PRESETS = {"aurora", "sunset", "ocean", "forest", "neon", "midnight"}
+_SAFE_BG_URL_RE = re.compile(r"^/media/backgrounds/[A-Za-z0-9_.-]+\.(png|jpg|jpeg|webp|gif)$", re.I)
+
+
+def _validate_background_value(value: str) -> str:
+    v = (value or "").strip()
+    if v in ALLOWED_BG_PRESETS or _SAFE_BG_URL_RE.match(v):
+        return v
+    raise HTTPException(status_code=400, detail="Background tidak valid")
+
+
+def _is_valid_image(content: bytes, ext: str) -> bool:
+    if ext == ".png":
+        return content.startswith(b"\x89PNG\r\n\x1a\n")
+    if ext in (".jpg", ".jpeg"):
+        return content.startswith(b"\xff\xd8\xff")
+    if ext == ".gif":
+        return content.startswith((b"GIF87a", b"GIF89a"))
+    if ext == ".webp":
+        return len(content) >= 12 and content[:4] == b"RIFF" and content[8:12] == b"WEBP"
+    return False
+
+
+def _public_device(row: dict) -> dict:
+    data = dict(row)
+    data["has_password"] = bool(data.pop("password", ""))
+    return data
 
 
 # ---------- Public (login background) ----------
@@ -48,31 +85,32 @@ def public_background():
 
 
 @router.put("/settings/background")
-def set_background(data: dict, user: dict = Depends(require_admin)):
-    save_settings({"login_background": str(data.get("value", "aurora"))})
-    return {"message": "ok"}
+def set_background(data: BackgroundIn, user: dict = Depends(require_admin)):
+    value = _validate_background_value(data.value)
+    save_settings({"login_background": value})
+    return {"message": "ok", "value": value}
 
 
 async def _save_background_file(file: UploadFile):
-    import time
-
     upload_dir = BACKGROUND_DIR
     upload_dir.mkdir(parents=True, exist_ok=True)
     ext = Path(file.filename or "").suffix.lower()
     if ext not in (".png", ".jpg", ".jpeg", ".webp", ".gif"):
         raise HTTPException(status_code=400, detail="Format gambar tidak didukung")
-    # Unique name per upload so the browser never serves a cached old image.
-    name = f"login-bg-{int(time.time() * 1000)}{ext}"
-    dest = upload_dir / name
     content = await file.read()
     if len(content) > 8 * 1024 * 1024:
         raise HTTPException(status_code=400, detail="Ukuran maksimal 8MB")
+    if not _is_valid_image(content, ext):
+        raise HTTPException(status_code=400, detail="Isi file bukan gambar yang valid")
+    # Unique name per upload so the browser never serves a cached old image.
+    name = f"login-bg-{int(time.time() * 1000)}{ext}"
+    dest = upload_dir / name
     dest.write_bytes(content)
     for old in upload_dir.glob("login-bg*"):
         if old != dest and old.is_file():
             try:
                 old.unlink()
-            except Exception:
+            except OSError:
                 pass
     url = f"/media/backgrounds/{name}"
     save_settings({"login_background": url})
@@ -90,6 +128,10 @@ def login(data: LoginIn, request: Request):
     ip = request.client.host if request.client else "unknown"
     now = time.time()
     with _login_lock:
+        # Prune expired rate-limit entries to prevent unbounded memory growth.
+        expired = [k for k, (_, exp) in _login_attempts.items() if now > exp]
+        for k in expired:
+            _login_attempts.pop(k, None)
         count, reset_at = _login_attempts.get(ip, (0, now + LOGIN_WINDOW))
         if now > reset_at:
             count, reset_at = 0, now + LOGIN_WINDOW
@@ -149,7 +191,7 @@ def add_user(data: UserIn, user: dict = Depends(require_admin)):
                 (data.username, hash_password(data.password), data.role),
             )
             uid = cur.lastrowid
-    except Exception:
+    except sqlite3.IntegrityError:
         raise HTTPException(status_code=400, detail="Username sudah digunakan")
     log_action(user["username"], "add_user", f"Created user {data.username}")
     return {"id": uid, "username": data.username, "role": data.role}
@@ -188,7 +230,7 @@ def add_group(data: GroupIn, user: dict = Depends(get_current_user)):
                 (data.name, data.description),
             )
             gid = cur.lastrowid
-    except Exception:
+    except sqlite3.IntegrityError:
         raise HTTPException(status_code=400, detail="Nama group sudah digunakan")
     log_action(user["username"], "add_group", data.name)
     return {"id": gid, "name": data.name, "description": data.description}
@@ -196,11 +238,16 @@ def add_group(data: GroupIn, user: dict = Depends(get_current_user)):
 
 @router.put("/groups/{gid}")
 def update_group(gid: int, data: GroupIn, user: dict = Depends(get_current_user)):
-    with db() as conn:
-        conn.execute(
-            "UPDATE groups SET name=?, description=? WHERE id=?",
-            (data.name, data.description, gid),
-        )
+    try:
+        with db() as conn:
+            cur = conn.execute(
+                "UPDATE groups SET name=?, description=? WHERE id=?",
+                (data.name, data.description, gid),
+            )
+            if cur.rowcount == 0:
+                raise HTTPException(status_code=404, detail="Group tidak ditemukan")
+    except sqlite3.IntegrityError:
+        raise HTTPException(status_code=400, detail="Nama group sudah digunakan")
     log_action(user["username"], "update_group", data.name)
     return {"message": "Group diperbarui"}
 
@@ -208,7 +255,9 @@ def update_group(gid: int, data: GroupIn, user: dict = Depends(get_current_user)
 @router.delete("/groups/{gid}")
 def delete_group(gid: int, user: dict = Depends(get_current_user)):
     with db() as conn:
-        conn.execute("DELETE FROM groups WHERE id=?", (gid,))
+        cur = conn.execute("DELETE FROM groups WHERE id=?", (gid,))
+        if cur.rowcount == 0:
+            raise HTTPException(status_code=404, detail="Group tidak ditemukan")
     log_action(user["username"], "delete_group", str(gid))
     return {"message": "Group dihapus"}
 
@@ -238,7 +287,7 @@ def list_devices(
         where.append("(d.name LIKE ? OR d.host LIKE ?)")
         params.extend([f"%{search}%", f"%{search}%"])
     clause = "WHERE " + " AND ".join(where) if where else ""
-    return _device_rows(clause, params)
+    return [_public_device(r) for r in _device_rows(clause, params)]
 
 
 @router.get("/devices/{did}")
@@ -246,19 +295,27 @@ def get_device(did: int, user: dict = Depends(get_current_user)):
     rows = _device_rows("WHERE d.id=?", (did,))
     if not rows:
         raise HTTPException(status_code=404, detail="Device tidak ditemukan")
-    return rows[0]
+    return _public_device(rows[0])
 
 
 @router.post("/devices", status_code=201)
 def add_device(data: DeviceIn, user: dict = Depends(get_current_user)):
     with db() as conn:
+        password = data.password
+        if not password and data.copy_password_from:
+            src = conn.execute(
+                "SELECT password FROM devices WHERE id=?",
+                (data.copy_password_from,),
+            ).fetchone()
+            if src:
+                password = src["password"]
         cur = conn.execute(
             "INSERT INTO devices(name, host, port, device_type, connection, username, password, "
             "group_id, retention, storage_mode, enabled, export_sensitive, notes) "
             "VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)",
             (
                 data.name, data.host, data.port, data.device_type, data.connection,
-                data.username, data.password, data.group_id, data.retention,
+                data.username, password, data.group_id, data.retention,
                 data.storage_mode, data.enabled, data.export_sensitive, data.notes,
             ),
         )
@@ -291,17 +348,29 @@ def update_device(did: int, data: DeviceIn, user: dict = Depends(get_current_use
 @router.delete("/devices/{did}")
 def delete_device(did: int, user: dict = Depends(get_current_user)):
     with db() as conn:
+        exists = conn.execute("SELECT id FROM devices WHERE id=?", (did,)).fetchone()
+        if not exists:
+            raise HTTPException(status_code=404, detail="Device tidak ditemukan")
         files = [r["filepath"] for r in conn.execute(
             "SELECT filepath FROM backups WHERE device_id=?", (did,)
         ).fetchall()]
+        # backups rows are removed automatically via ON DELETE CASCADE.
         conn.execute("DELETE FROM devices WHERE id=?", (did,))
-        conn.execute("DELETE FROM backups WHERE device_id=?", (did,))
+    parent_dirs = set()
     for f in files:
-        try:
-            p = Path(f)
+        p = safe_backup_path(f)
+        if p:
+            parent_dirs.add(p.parent)
             if p.exists():
-                p.unlink()
-        except Exception:
+                try:
+                    p.unlink()
+                except OSError:
+                    pass
+    for d in parent_dirs:
+        try:
+            if d.exists() and not any(d.iterdir()):
+                d.rmdir()
+        except OSError:
             pass
     log_action(user["username"], "delete_device", str(did))
     return {"message": "Device dihapus"}
@@ -314,6 +383,8 @@ def test_device(did: int, user: dict = Depends(get_current_user)):
         raise HTTPException(status_code=404, detail="Device tidak ditemukan")
     result = fetch_config(rows[0], timeout=15, version_only=True)
     if not result.get("success"):
+        with db() as conn:
+            conn.execute("UPDATE devices SET status='offline' WHERE id=?", (did,))
         raise HTTPException(status_code=400, detail=result.get("error", "Gagal terhubung"))
     with db() as conn:
         conn.execute(
@@ -345,7 +416,10 @@ def refresh_status(user: dict = Depends(get_current_user)):
 def backup_single(did: int, user: dict = Depends(get_current_user)):
     result = backup_device(did, triggered_by=user["username"])
     if not result.get("success"):
-        raise HTTPException(status_code=500, detail=result.get("error", "Backup gagal"))
+        err = result.get("error", "Backup gagal")
+        log_action(user["username"], "backup_failed", f"Device #{did} {err[:120]}")
+        code = 404 if err == "Device not found" else 502
+        raise HTTPException(status_code=code, detail=err)
     log_action(user["username"], "backup", f"Device #{did} {result.get('filename','')}")
     return result
 
@@ -354,7 +428,7 @@ def backup_single(did: int, user: dict = Depends(get_current_user)):
 @router.get("/backups")
 def list_backups(
     device_id: int | None = None,
-    limit: int = 200,
+    limit: int = Query(default=200, ge=1, le=1000),
     user: dict = Depends(get_current_user),
 ):
     with db() as conn:
@@ -374,8 +448,8 @@ def view_backup(bid: int, user: dict = Depends(get_current_user)):
         row = conn.execute("SELECT * FROM backups WHERE id=?", (bid,)).fetchone()
     if not row:
         raise HTTPException(status_code=404, detail="Backup tidak ditemukan")
-    p = Path(row["filepath"])
-    if not p.exists():
+    p = safe_backup_path(row["filepath"])
+    if not p or not p.exists():
         raise HTTPException(status_code=404, detail="File tidak ditemukan di storage")
     return PlainTextResponse(p.read_text(encoding="utf-8", errors="replace"), media_type="text/plain")
 
@@ -386,8 +460,8 @@ def download_backup(bid: int, user: dict = Depends(get_current_user)):
         row = conn.execute("SELECT * FROM backups WHERE id=?", (bid,)).fetchone()
     if not row:
         raise HTTPException(status_code=404, detail="Backup tidak ditemukan")
-    p = Path(row["filepath"])
-    if not p.exists():
+    p = safe_backup_path(row["filepath"])
+    if not p or not p.exists():
         raise HTTPException(status_code=404, detail="File tidak ditemukan di storage")
     return FileResponse(str(p), filename=row["filename"], media_type="text/plain")
 
@@ -398,12 +472,12 @@ def delete_backup(bid: int, user: dict = Depends(get_current_user)):
         row = conn.execute("SELECT filepath FROM backups WHERE id=?", (bid,)).fetchone()
         if not row:
             raise HTTPException(status_code=404, detail="Backup tidak ditemukan")
-        try:
-            p = Path(row["filepath"])
-            if p.exists():
+        p = safe_backup_path(row["filepath"])
+        if p and p.exists():
+            try:
                 p.unlink()
-        except Exception:
-            pass
+            except OSError:
+                pass
         conn.execute("DELETE FROM backups WHERE id=?", (bid,))
     return {"message": "Backup dihapus"}
 
@@ -439,16 +513,25 @@ def get_all_settings(user: dict = Depends(get_current_user)):
 
 @router.put("/settings")
 def update_settings(data: SettingsIn, user: dict = Depends(require_admin)):
-    if "login_opacity" in data.values:
+    filtered = {k: str(v) for k, v in data.values.items() if k in DEFAULT_SETTINGS}
+    if "login_opacity" in filtered:
         try:
-            data.values["login_opacity"] = str(
-                max(0, min(100, int(float(data.values["login_opacity"]))))
+            filtered["login_opacity"] = str(
+                max(0, min(100, int(float(filtered["login_opacity"]))))
             )
         except (TypeError, ValueError):
-            data.values["login_opacity"] = "72"
-    save_settings(data.values)
+            filtered["login_opacity"] = "72"
+    if "login_background" in filtered:
+        filtered["login_background"] = _validate_background_value(filtered["login_background"])
+    if "auto_cron" in filtered and filtered["auto_cron"].strip():
+        try:
+            CronTrigger.from_crontab(filtered["auto_cron"].strip())
+            filtered["auto_cron"] = filtered["auto_cron"].strip()
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=f"Format cron tidak valid: {exc}")
+    save_settings(filtered)
     reload_jobs()
-    log_action(user["username"], "update_settings", ",".join(data.values.keys()))
+    log_action(user["username"], "update_settings", ",".join(filtered.keys()))
     return {"message": "Pengaturan disimpan"}
 
 
@@ -456,15 +539,20 @@ def update_settings(data: SettingsIn, user: dict = Depends(require_admin)):
 def test_backend(backend: str, user: dict = Depends(require_admin)):
     settings = get_settings()
     device = {"name": "connection-test", "host": settings.get("sftp_host", "")}
-    dummy = Path(__file__).parent / "__init__.py"
-    if backend == "email":
-        msg = send_email(settings, dummy, "savcon-test.txt", device)
-    elif backend == "sftp":
-        msg = send_sftp(settings, dummy, "savcon-test.txt", device)
-    elif backend == "gdrive":
-        msg = send_gdrive(settings, dummy, "savcon-test.txt", device)
-    else:
-        raise HTTPException(status_code=400, detail="Backend tidak dikenal")
+    with tempfile.NamedTemporaryFile("w", suffix=".txt", delete=False, encoding="utf-8") as tmp:
+        tmp.write("Savcon Manager backend connection test.\n")
+        tmp_path = Path(tmp.name)
+    try:
+        if backend == "email":
+            msg = send_email(settings, tmp_path, "savcon-test.txt", device)
+        elif backend == "sftp":
+            msg = send_sftp(settings, tmp_path, "savcon-test.txt", device)
+        elif backend == "gdrive":
+            msg = send_gdrive(settings, tmp_path, "savcon-test.txt", device)
+        else:
+            raise HTTPException(status_code=400, detail="Backend tidak dikenal")
+    finally:
+        tmp_path.unlink(missing_ok=True)
     return {"result": msg}
 
 
@@ -495,7 +583,10 @@ def dashboard(user: dict = Depends(get_current_user)):
 
 
 @router.get("/activity")
-def activity(limit: int = 100, user: dict = Depends(get_current_user)):
+def activity(
+    limit: int = Query(default=100, ge=1, le=1000),
+    user: dict = Depends(get_current_user),
+):
     with db() as conn:
         rows = conn.execute(
             "SELECT * FROM activity_logs ORDER BY id DESC LIMIT ?", (limit,)

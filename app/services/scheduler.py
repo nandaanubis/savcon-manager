@@ -1,10 +1,14 @@
 """APScheduler wrapper: configurable cron auto-backup + periodic status refresh."""
+import logging
+
 from apscheduler.schedulers.background import BackgroundScheduler
 from apscheduler.triggers.cron import CronTrigger
 
+from ..config import TIMEZONE
 from ..db import db, get_settings
 
-scheduler = BackgroundScheduler(timezone="Asia/Jakarta")
+logger = logging.getLogger(__name__)
+scheduler = BackgroundScheduler(timezone=TIMEZONE)
 
 
 def _auto_backup_job():
@@ -37,8 +41,8 @@ def reload_jobs():
                 max_instances=1,
                 coalesce=True,
             )
-        except Exception:
-            pass
+        except Exception as exc:
+            logger.warning("Invalid auto_cron '%s': %s", cron, exc)
     scheduler.add_job(
         _status_job,
         "interval",

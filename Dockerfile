@@ -11,12 +11,8 @@ RUN apt-get update \
  && rm -rf /var/lib/apt/lists/*
 
 COPY requirements.txt .
-RUN pip install --no-cache-dir -r requirements.txt
-# Keep build tooling patched (pip/setuptools advisories)
-RUN pip install --no-cache-dir --upgrade pip setuptools
-# Cisco IOS/NX-OS legacy SSH hosts only offer ssh-rsa (SHA-1).
-# Paramiko 4+ removed it, so pin to 3.x for legacy device compatibility.
-RUN pip install --no-cache-dir "paramiko==3.5.0"
+RUN pip install --no-cache-dir -r requirements.txt \
+ && pip install --no-cache-dir --upgrade pip setuptools
 
 COPY app/ ./app/
 RUN mkdir -p /app/data/backups /app/data/backgrounds
